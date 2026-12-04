@@ -3,10 +3,11 @@
 // 仓储函数只依赖 KV 接口，因此同一套保存/恢复逻辑可在 Node 测试中用 MemoryKV 验证。
 
 import type { ExperimentState } from '../engine/types';
+import { defaultRangeLockState } from '../engine/range';
 import { KV, STORES } from './kv';
 
 const DB_NAME = 'txn-concurrency-lab';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 interface StoreSpec {
   name: string;
@@ -19,6 +20,7 @@ const SCHEMA: StoreSpec[] = [
   { name: STORES.private, keyPath: 'experimentId' },
   { name: STORES.locks, keyPath: 'experimentId' },
   { name: STORES.trajectory, keyPath: 'experimentId' },
+  { name: STORES.ranges, keyPath: 'experimentId' },
 ];
 
 /** 原生 IndexedDB 的 Promise 化 KV 实现 */
@@ -134,7 +136,13 @@ interface TrajectorySlice {
   lastAdjudication: ExperimentState['lastAdjudication'];
 }
 
-/** 把完整状态拆成四个切片分别写入 */
+interface RangesSlice {
+  experimentId: string;
+  rangeLocks: ExperimentState['rangeLocks'];
+  scanResults: ExperimentState['scanResults'];
+}
+
+/** 把完整状态拆成五个切片分别写入 */
 export async function saveExperimentSlices(kv: KV, s: ExperimentState, now: number): Promise<void> {
   const meta: ExperimentMeta = {
     id: s.id,
@@ -171,23 +179,30 @@ export async function saveExperimentSlices(kv: KV, s: ExperimentState, now: numb
     lastOutcome: s.lastOutcome,
     lastAdjudication: s.lastAdjudication,
   };
+  const ranges: RangesSlice = {
+    experimentId: s.id,
+    rangeLocks: s.rangeLocks,
+    scanResults: s.scanResults,
+  };
   await Promise.all([
     kv.set(STORES.meta, s.id, meta),
     kv.set(STORES.committed, s.id, committed),
     kv.set(STORES.private, s.id, priv),
     kv.set(STORES.locks, s.id, locksSlice),
     kv.set(STORES.trajectory, s.id, traj),
+    kv.set(STORES.ranges, s.id, ranges),
   ]);
 }
 
-/** 从四个切片拼装完整状态；任一核心切片缺失则返回 null */
+/** 从五个切片拼装完整状态；任一核心切片缺失则返回 null（范围切片为新增，旧数据可缺省） */
 export async function loadExperimentSlices(kv: KV, id: string): Promise<ExperimentState | null> {
-  const [meta, committed, priv, locksSlice, traj] = await Promise.all([
+  const [meta, committed, priv, locksSlice, traj, rangesSlice] = await Promise.all([
     kv.get<ExperimentMeta>(STORES.meta, id),
     kv.get<CommittedSlice>(STORES.committed, id),
     kv.get<PrivateSlice>(STORES.private, id),
     kv.get<LocksSlice>(STORES.locks, id),
     kv.get<TrajectorySlice>(STORES.trajectory, id),
+    kv.get<RangesSlice>(STORES.ranges, id),
   ]);
   if (!meta || !committed || !priv || !locksSlice || !traj) return null;
   return {
@@ -204,6 +219,8 @@ export async function loadExperimentSlices(kv: KV, id: string): Promise<Experime
     sessions: priv.sessions,
     executions: priv.executions,
     locks: locksSlice.locks,
+    rangeLocks: rangesSlice?.rangeLocks ?? defaultRangeLockState(),
+    scanResults: rangesSlice?.scanResults ?? [],
     trajectory: traj.trajectory,
     actionLog: traj.actionLog,
     seq: priv.seq,
@@ -236,16 +253,18 @@ export async function sliceStats(kv: KV, id: string): Promise<Record<string, { r
     records: payload ? 1 : 0,
     bytes: payload ? JSON.stringify(payload).length : 0,
   });
-  const [c, p, l, t] = await Promise.all([
+  const [c, p, l, t, r] = await Promise.all([
     kv.get(STORES.committed, id),
     kv.get(STORES.private, id),
     kv.get(STORES.locks, id),
     kv.get(STORES.trajectory, id),
+    kv.get(STORES.ranges, id),
   ]);
   return {
     [STORES.committed]: read(c),
     [STORES.private]: read(p),
     [STORES.locks]: read(l),
     [STORES.trajectory]: read(t),
+    [STORES.ranges]: read(r),
   };
 }

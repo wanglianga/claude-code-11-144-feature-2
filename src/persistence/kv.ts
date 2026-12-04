@@ -8,10 +8,12 @@ export const STORES = {
   committed: 'slice_committed',
   /** 切片 2：会话与各执行的私有状态（脚本/PC/局部变量/私有写集） */
   private: 'slice_private',
-  /** 切片 3：锁表与等待队列 */
+  /** 切片 3：基础记录锁表与等待队列 */
   locks: 'slice_locks',
   /** 切片 4：运行轨迹 + 用户操作日志 + 计数器 */
   trajectory: 'slice_trajectory',
+  /** 切片 5：范围谓词锁/区间队列 + SCAN 谓词结果（独立留存） */
+  ranges: 'slice_ranges',
 } as const;
 
 export type StoreName = (typeof STORES)[keyof typeof STORES];

@@ -74,6 +74,10 @@ export class LabController {
     this.dispatch({ t: 'set-policy', policy });
   }
 
+  setRangeMode(granularity: ExperimentState['rangeLocks']['granularity'], bucketWidth?: number): void {
+    this.dispatch({ t: 'set-range-mode', granularity, bucketWidth });
+  }
+
   editScript(sessionId: string, text: string): void {
     this.dispatch({ t: 'edit-script', sessionId, text });
   }
@@ -245,7 +249,7 @@ export class LabController {
       return sess?.currentExecId != null ? s.executions[sess.currentExecId] : undefined;
     };
 
-    // 1) 阻塞指令的锁已被唤醒授予（pump 已加锁，但指令数据动作尚未执行）→ 继续单步该会话
+    // 1) 阻塞指令的锁已被唤醒授予（pump 已加锁/保护，但指令数据动作尚未执行）→ 继续单步该会话
     for (const sess of s.sessions) {
       const e = execOfSession(sess.id);
       if (!e || e.status !== 'running') continue;
@@ -263,27 +267,46 @@ export class LabController {
           };
         }
       }
+      if (ins?.kind === 'SCAN' || ins?.kind === 'INSERT' || ins?.kind === 'DELETE') {
+        const heldRange = s.rangeLocks.protections.some(
+          (p) => p.execId === e.execId && p.target.instrIndex === e.pc,
+        );
+        if (heldRange) {
+          const desc =
+            ins.kind === 'SCAN' ? `SCAN [${ins.l},${ins.r})` : `${ins.kind} 键 ${ins.key}`;
+          return {
+            sessionId: sess.id,
+            sessionName: sess.name,
+            kind: 'resume-blocked',
+            label: `继续单步「${sess.name}」`,
+            reason: `其第 ${ins.index + 1} 条指令（${desc}）的范围保护已完整授予，再点一次单步即可计算扫描结果/完成写指令（阻塞未越过它）`,
+          };
+        }
+      }
     }
 
-    // 2) 有会话正在等待 → 建议推进阻挡者（持锁者）会话
+    // 2) 有会话正在等待 → 建议推进阻挡者（持锁/持范围保护者）会话
     for (const sess of s.sessions) {
       const e = execOfSession(sess.id);
       if (!e || e.status !== 'waiting' || e.waitRequestId == null) continue;
-      const req = Object.values(s.locks)
+      const recordReq = Object.values(s.locks)
         .flatMap((l) => l.queue)
         .find((q) => q.id === e.waitRequestId);
+      const rangeReq = s.rangeLocks.queue.find((q) => q.id === e.waitRequestId);
+      const req = recordReq ?? rangeReq;
       const holderEdge = req?.edges.find((x) => x.reason === 'holder-conflict');
       const targetId = holderEdge?.toExecId ?? req?.edges[0]?.toExecId;
       const targetExec = targetId != null ? s.executions[targetId] : undefined;
       if (targetExec) {
         const targetSess = s.sessions.find((x) => x.id === targetExec.sessionId);
         if (targetSess) {
+          const scopeNote = holderEdge?.scope === 'extra' ? '（粗桶额外阻挡，原谓词并不重叠）' : '';
           return {
             sessionId: targetSess.id,
             sessionName: targetSess.name,
             kind: 'step-holder',
             label: `单步推进阻挡者「${targetSess.name}」`,
-            reason: `「${sess.name}」正等待执行 #${targetExec.execId}（${nameOf(targetExec.sessionId)}）在键 ${req?.key} 上的锁；推进持锁会话的下一条指令（通常是 COMMIT/ABORT）以释放锁`,
+            reason: `「${sess.name}」正等待执行 #${targetExec.execId}（${nameOf(targetExec.sessionId)}）的${rangeReq ? '范围' : '记录'}锁/保护${scopeNote}；推进持锁会话的下一条指令（通常是 COMMIT/ABORT）以释放保护`,
           };
         }
       }

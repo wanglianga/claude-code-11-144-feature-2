@@ -97,13 +97,18 @@ const TRACE_LABEL: Record<TraceKind, string> = {
   'get-committed': '读已提交',
   'get-missing': '读缺失',
   'get-self': '读自写',
+  'scan-result': 'SCAN 结果',
   'lock-granted': '锁授予',
   'lock-upgrade-granted': '升级授予',
   'wait-enqueue': '进入等待',
   'wait-granted': 'FIFO 唤醒',
   'wait-cancelled': '等待撤销',
   'put-private': '私有写',
-  'expr-rejected': '指令拒绝',
+  'insert-private': '私有插入',
+  'delete-private': '私有删除',
+  'instr-rejected': '指令前置失败',
+  'range-mode-changed': '范围粒度切换',
+  'expr-rejected': '表达式拒绝',
   commit: 'COMMIT',
   abort: 'ABORT',
   'cycle-detected': '检环',
@@ -116,7 +121,15 @@ const TRACE_LABEL: Record<TraceKind, string> = {
 const FILTERS: { key: string; label: string; kinds?: TraceKind[] }[] = [
   { key: 'all', label: '全部' },
   { key: 'lock', label: '锁/等待', kinds: ['lock-granted', 'lock-upgrade-granted', 'wait-enqueue', 'wait-granted', 'wait-cancelled', 'stale-event'] },
-  { key: 'txn', label: '事务', kinds: ['begin', 'get-committed', 'get-missing', 'get-self', 'put-private', 'expr-rejected', 'commit', 'abort', 'restart', 'script-edited'] },
+  {
+    key: 'txn',
+    label: '事务',
+    kinds: [
+      'begin', 'get-committed', 'get-missing', 'get-self', 'scan-result',
+      'put-private', 'insert-private', 'delete-private', 'instr-rejected', 'expr-rejected',
+      'range-mode-changed', 'commit', 'abort', 'restart', 'script-edited',
+    ],
+  },
   { key: 'judge', label: '裁决', kinds: ['cycle-detected', 'waitdie-decision', 'victim-abort'] },
 ];
 
@@ -173,8 +186,9 @@ const STORE_LABELS: Record<string, string> = {
   experiments: '实验元数据',
   slice_committed: '① 已提交表切片',
   slice_private: '② 会话私有状态切片',
-  slice_locks: '③ 锁队列切片',
+  slice_locks: '③ 记录锁队列切片',
   slice_trajectory: '④ 运行轨迹/操作日志切片',
+  slice_ranges: '⑤ 范围锁/扫描结果切片',
 };
 
 export function LabPanel({ controller }: { controller: LabController }) {
@@ -309,8 +323,13 @@ export function LabPanel({ controller }: { controller: LabController }) {
           <div className={`replay-report ${report.consistent ? 'ok' : 'bad'}`}>
             {report.consistent ? '✅ 重放与快照一致' : `❌ 重放不一致（${report.diffs.length} 处）`}
             <div className="replay-stats">
-              提交 {report.replayed.commitCount} · 执行 {report.replayed.executionCount}（中止 {report.replayed.abortedExecs.join(',') || '无'} / 提交 {report.replayed.committedExecs.join(',') || '无'}）· 事件 {report.replayed.eventCount} · 未决等待 {report.replayed.waitingCount}
+              提交 {report.replayed.commitCount} · 执行 {report.replayed.executionCount}（中止 {report.replayed.abortedExecs.join(',') || '无'} / 提交 {report.replayed.committedExecs.join(',') || '无'}）· 事件 {report.replayed.eventCount} · 记录等待 {report.replayed.waitingCount} · 区间等待 {report.replayed.rangeWaitingCount} · SCAN {report.replayed.scanCount}（逐键核验 {report.scanChecks.filter((c) => c.ok).length}/{report.scanChecks.length} 通过）
             </div>
+            {report.scanChecks.some((c) => !c.ok) && (
+              <ul className="diff-list">
+                {report.scanChecks.filter((c) => !c.ok).flatMap((c) => c.problems.map((p) => <li key={`${c.scanId}-${p}`}>{p}</li>))}
+              </ul>
+            )}
             {!report.consistent && (
               <ul className="diff-list">{report.diffs.slice(0, 12).map((d, i) => <li key={i}>{d}</li>)}</ul>
             )}

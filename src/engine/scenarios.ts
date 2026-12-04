@@ -2,7 +2,7 @@
 // 模板本身不预设任何执行结果，也不硬编码事务编号。
 
 import { applyAction, createExperiment } from './engine';
-import type { ExperimentState, PolicyKind, UserAction } from './types';
+import type { ExperimentState, PolicyKind, RangeGranularity, UserAction } from './types';
 
 export interface ScenarioSessionSeed {
   id: string;
@@ -12,9 +12,12 @@ export interface ScenarioSessionSeed {
 }
 
 export interface GuideStep {
-  /** 目标会话名（UI 据此高亮建议按钮） */
+  /** 目标会话名（UI 据此高亮建议按钮）；range-mode 步骤可为空 */
   session: string;
-  action: 'step' | 'abort' | 'restart';
+  action: 'step' | 'abort' | 'restart' | 'range-mode';
+  /** action='range-mode' 时切换到的粒度 */
+  rangeMode?: RangeGranularity;
+  rangeBucketWidth?: number;
   title: string;
   expect: string;
 }
@@ -24,6 +27,9 @@ export interface ScenarioTemplate {
   name: string;
   tagline: string;
   policy: PolicyKind;
+  /** 载入后设置的范围锁粒度（缺省 precise） */
+  rangeMode?: RangeGranularity;
+  rangeBucketWidth?: number;
   initialTable: Record<string, number>;
   keyLabels: Record<string, string>;
   sessions: ScenarioSessionSeed[];
@@ -206,6 +212,163 @@ ABORT`,
       'COMMIT 一次性原子采用整个私有写集；对已提交执行再次单步 COMMIT 只得到 noop。',
     ],
   },
+  {
+    id: 'range-predicate-lock',
+    name: '范围谓词锁 · SCAN/INSERT/DELETE 防幻读',
+    tagline:
+      'T1 扫 [10,20) 空结果并持有真正的范围保护；T2 插 15 必须等待，T3 插 25 在精确区间下先走、在宽 100 桶下被额外挡住；另含端点 r/l 语义与两个范围升级',
+    policy: 'deadlock',
+    initialTable: {},
+    keyLabels: {},
+    sessions: [
+      {
+        id: 't1',
+        name: 'T1 · 扫描[10,20)（谓词 S）',
+        color: '#4f8cff',
+        text: `BEGIN
+SCAN 10 20 -> s1
+SCAN 10 20 -> s2
+COMMIT`,
+      },
+      {
+        id: 't2',
+        name: 'T2 · 插入 15（落入[10,20)）',
+        color: '#e08a2e',
+        text: `BEGIN
+INSERT 15 = 150
+COMMIT`,
+      },
+      {
+        id: 't3',
+        name: 'T3 · 插入 25（与谓词无关）',
+        color: '#3aa76d',
+        text: `BEGIN
+INSERT 25 = 250
+COMMIT`,
+      },
+      {
+        id: 'er-scan',
+        name: '端点r · 扫描[100,200)',
+        color: '#0ea5b7',
+        text: `BEGIN
+SCAN 100 200 -> er1
+SCAN 100 200 -> er2
+COMMIT`,
+      },
+      {
+        id: 'er-ins',
+        name: '端点r · 恰在 r=200 插入',
+        color: '#d9576b',
+        text: `BEGIN
+INSERT 200 = 2000
+COMMIT`,
+      },
+      {
+        id: 'el-scan',
+        name: '端点l · 扫描[300,400)',
+        color: '#8a6dff',
+        text: `BEGIN
+SCAN 300 400 -> el1
+SCAN 300 400 -> el2
+COMMIT`,
+      },
+      {
+        id: 'el-ins',
+        name: '端点l · 恰在 l=300 插入',
+        color: '#f0a83a',
+        text: `BEGIN
+INSERT 300 = 3000
+COMMIT`,
+      },
+      {
+        id: 'up1',
+        name: '升级① · 扫描[500,600)内插550',
+        color: '#3aa76d',
+        text: `BEGIN
+SCAN 500 600 -> u1
+INSERT 550 = 5500
+SCAN 500 600 -> u1b
+COMMIT`,
+      },
+      {
+        id: 'up2a',
+        name: '升级②A · 扫描[700,800)',
+        color: '#4f8cff',
+        text: `BEGIN
+SCAN 700 800 -> a
+INSERT 750 = 1
+COMMIT`,
+      },
+      {
+        id: 'up2b',
+        name: '升级②B · 扫描[750,900)',
+        color: '#e08a2e',
+        text: `BEGIN
+SCAN 750 900 -> b
+INSERT 750 = 2
+COMMIT`,
+      },
+    ],
+    guide: [
+      // —— 阶段 A：核心谓词保护时序（精确区间模式） ——
+      { session: 'T1 · 扫描[10,20)（谓词 S）', action: 'step', title: 'T1 · 单步 BEGIN', expect: '执行 #1 起，开始戳按首次 BEGIN 分配；当前为精确区间模式' },
+      { session: 'T1 · 扫描[10,20)（谓词 S）', action: 'step', title: 'T1 · 单步 SCAN 10 20 -> s1', expect: '先取得精确 S 保护 [10,20)，空表结果 0 键；SCAN 记录与保护独立留存' },
+      { session: 'T2 · 插入 15（落入[10,20)）', action: 'step', title: 'T2 · 单步 BEGIN', expect: 'T2 开始' },
+      { session: 'T2 · 插入 15（落入[10,20)）', action: 'step', title: 'T2 · 单步 INSERT 15 = 150', expect: 'X 保护 [15,16) 与 T1 的 [10,20) 半开交叠 → 真实冲突，T2 进入区间队列（边标 语义交叠·真正阻挡 real），PC 停在 INSERT' },
+      { session: 'T3 · 插入 25（与谓词无关）', action: 'step', title: 'T3 · 单步 BEGIN', expect: 'T3 开始' },
+      { session: 'T3 · 插入 25（与谓词无关）', action: 'step', title: 'T3 · 单步 INSERT 25 = 250', expect: '精确模式 [25,26) 与 [10,20) 不交叠 → 立即授予并完成私有插入；T3 等待指令数=0，可以先走' },
+      { session: 'T3 · 插入 25（与谓词无关）', action: 'step', title: 'T3 · 单步 COMMIT', expect: '提交键 25=250；T3 全程未等待（右侧范围页签可查交叠比较）' },
+      { session: 'T1 · 扫描[10,20)（谓词 S）', action: 'step', title: 'T1 · 单步第二次 SCAN（s2）', expect: '同事务重入 S 保护；结果仍为空——T2 的 15 被挡在队列、未提交，T1 第二次扫描依旧看不到 15' },
+      { session: 'T1 · 扫描[10,20)（谓词 S）', action: 'step', title: 'T1 · 单步 COMMIT', expect: 'T1 空写集提交并释放 [10,20) 保护；FIFO 泵立即授予 T2 的区间申请' },
+      { session: 'T2 · 插入 15（落入[10,20)）', action: 'step', title: 'T2 · 再单步完成 INSERT 15', expect: '保护已授予（提示再点一次）；存在性通过，私有写 15=150' },
+      { session: 'T2 · 插入 15（落入[10,20)）', action: 'step', title: 'T2 · 单步 COMMIT', expect: '提交键 15=150；T2 恰有 1 条等待指令（真实范围冲突所致）' },
+      // —— 阶段 B：端点语义 ——
+      { session: '端点r · 扫描[100,200)', action: 'step', title: '端点 r：扫描方 BEGIN + SCAN[100,200)（点两次）', expect: '空表扫描，持 [100,200) S 保护' },
+      { session: '端点r · 恰在 r=200 插入', action: 'step', title: '端点 r：插入方 BEGIN + INSERT 200=2000（点两次）', expect: '[200,201) 与 [100,200) 在端点 200 相接，半开区间不交叠 → 立即授予、不等待；随后 COMMIT' },
+      { session: '端点r · 扫描[100,200)', action: 'step', title: '端点 r：扫描方第二次 SCAN', expect: '结果仍为空：键 200 恰在右端点 r，不属于 [100,200)' },
+      { session: '端点r · 扫描[100,200)', action: 'step', title: '端点 r：扫描方 COMMIT', expect: '释放 [100,200)；键 200=2000 留在表中但从未进入该扫描结果' },
+      { session: '端点l · 扫描[300,400)', action: 'step', title: '端点 l：扫描方 BEGIN + SCAN[300,400)（点两次）', expect: '持 [300,400) S 保护' },
+      { session: '端点l · 恰在 l=300 插入', action: 'step', title: '端点 l：插入方 BEGIN + INSERT 300=3000（点两次）', expect: '[300,301) 与 [300,400) 在左端点 l=300 重合 → 真实交叠，插入方阻塞等待' },
+      { session: '端点l · 扫描[300,400)', action: 'step', title: '端点 l：扫描方第二次 SCAN', expect: '仍无 300（插入方未提交且被挡）' },
+      { session: '端点l · 扫描[300,400)', action: 'step', title: '端点 l：扫描方 COMMIT', expect: '释放保护，插入方被唤醒' },
+      { session: '端点l · 恰在 l=300 插入', action: 'step', title: '端点 l：插入方完成 INSERT 并 COMMIT（点两次）', expect: '插入 300=3000 提交；证明 l 端点属于谓词保护' },
+      // —— 阶段 C：两个范围升级 ——
+      { session: '升级① · 扫描[500,600)内插550', action: 'step', title: '升级①：up1 BEGIN + SCAN[500,600)（点两次）', expect: 'up1 持 S 谓词保护' },
+      { session: '升级① · 扫描[500,600)内插550', action: 'step', title: '升级①：up1 INSERT 550=5500', expect: '同事务持有重叠 S 保护 → 识别为范围升级/可重入，X [55,551) 立即获准（upgrade 事件），原 S 谓词保护保留' },
+      { session: '升级① · 扫描[500,600)内插550', action: 'step', title: '升级①：up1 第二次 SCAN', expect: '结果包含本事务私写 550=5500（扫描视图叠加私有写）' },
+      { session: '升级① · 扫描[500,600)内插550', action: 'step', title: '升级①：up1 COMMIT', expect: '键 550=5500 提交，全部保护释放' },
+      { session: '升级②A · 扫描[700,800)', action: 'step', title: '升级②：A BEGIN + SCAN[700,800)（点两次）', expect: 'A 持 S [700,800)' },
+      { session: '升级②B · 扫描[750,900)', action: 'step', title: '升级②：B BEGIN + SCAN[750,900)（点两次）', expect: 'B 持 S [750,900)；两个 S 半开交叠但 S-S 共存' },
+      { session: '升级②A · 扫描[700,800)', action: 'step', title: '升级②：A INSERT 750=1', expect: 'A 的 X [750,751) 与 B 的 S [750,900) 冲突 → 升级申请排队，A 保留自己的 S' },
+      { session: '升级②B · 扫描[750,900)', action: 'step', title: '升级②：B INSERT 750=2', expect: 'B 的 X 同时冲突 A 的 S 与 A 的前序升级申请 → 范围等待环；检环裁决最年轻 B 受害中止，A 升级获授予' },
+      { session: '升级②A · 扫描[700,800)', action: 'step', title: '升级②：A 完成 INSERT 并 COMMIT（点两次）', expect: 'A 提交键 750=1' },
+      { session: '升级②B · 扫描[750,900)', action: 'restart', title: '升级②：B 点「重新启动」', expect: '新执行编号、沿用原开始戳；旧范围队列/唤醒不推进新执行' },
+      { session: '升级②B · 扫描[750,900)', action: 'step', title: '升级②：B 重启后单步到 INSERT', expect: '重扫可见 A 已提交的 750=1；INSERT 750=2 因键已存在而失败、PC 停住并给出「改 PUT/换键+重启」说明，不会悄悄变更新' },
+      { session: '升级②B · 扫描[750,900)', action: 'step', title: '升级②（选做）：把 B 脚本的 INSERT 改成 PUT 后重启走完', expect: '编辑脚本→主动中止/重启→PUT 750=2 提交；失败指令的可改脚本路径闭环' },
+      // —— 阶段 D：粗桶对照 ——
+      {
+        session: '',
+        action: 'range-mode',
+        rangeMode: 'bucket',
+        rangeBucketWidth: 100,
+        title: '桶对照：先在左侧重新「载入为新实验」本场景，再到「范围锁」页签切到固定宽度桶 W=100',
+        expect: '粒度= bucket/宽100；新实验状态为空，不带入上一实验的任何范围锁',
+      },
+      { session: 'T1 · 扫描[10,20)（谓词 S）', action: 'step', title: '桶对照：T1 BEGIN + SCAN[10,20)（点两次）', expect: '原谓词 [10,20)，实际保护扩张为桶 [0,100)（UI 同时显示两者）' },
+      { session: 'T2 · 插入 15（落入[10,20)）', action: 'step', title: '桶对照：T2 BEGIN + INSERT 15（点两次）', expect: 'T2 的桶也是 [0,100)：既是桶碰撞、语义也真重叠 → real 阻挡，等待' },
+      { session: 'T3 · 插入 25（与谓词无关）', action: 'step', title: '桶对照：T3 BEGIN + INSERT 25（点两次）', expect: '关键对照：T3 语义 [25,26) 与 [10,20) 不重叠，却因同桶 [0,100) 被挡，边标记「粗桶碰撞·额外阻挡 extra」；无关事务等待指令数=1' },
+      { session: 'T1 · 扫描[10,20)（谓词 S）', action: 'step', title: '桶对照：T1 第二次 SCAN 仍空，然后 COMMIT（点三次）', expect: 'T1 再扫仍无 15；提交后 T2、T3 按 FIFO 依次唤醒（T2 先于 T3）' },
+      { session: 'T2 · 插入 15（落入[10,20)）', action: 'step', title: '桶对照：T2 完成 INSERT + COMMIT（点两次）', expect: 'T2 提交 15=150' },
+      { session: 'T3 · 插入 25（与谓词无关）', action: 'step', title: '桶对照：T3 完成 INSERT + COMMIT（点两次）', expect: 'T3 最终也提交 25=250；它的等待完全来自粗桶额外保护（不漏冲突但多等）' },
+    ],
+    points: [
+      'SCAN 先申请覆盖整个谓词的共享范围保护、拿到完整保护后才计算结果；空结果同样把谓词保护保留到事务结束——这是“第二次扫描仍得到原结果”的真正原因，不是快照隔离。',
+      'INSERT/DELETE/写键 k 取 [k,k+1) 排他保护；扫描与点写只在半开区间交叠时逻辑冲突：恰在 l 插入冲突，恰在 r 插入不冲突。',
+      '私有写集的 insert/put/delete 墓碑先覆盖已提交视图；INSERT 遇已存在键、DELETE 遇缺失键都是指令失败且 PC 不动，并给出改脚本重启的新实验说明，绝不静默转成更新/插入。',
+      '精确区间模式下互不相交的 T3(25) 可先走；固定宽度桶（W=100）把 [10,20) 扩成 [0,100)，T3(25) 被额外挡住——界面区分原谓词、实际保护与 real/extra 阻挡，不把桶碰撞说成语义重叠。',
+      '一次多桶申请是单个 FIFO 队列申请，全有或全无；中止释放全套范围保护并整体撤销未获锁申请，旧唤醒不泄漏；扫描结果、范围锁/队列、提交写集独立留存并参与导出重放逐键核验。',
+    ],
+  },
 ];
 
 export function getScenario(id: string): ScenarioTemplate | undefined {
@@ -226,6 +389,13 @@ export function createStateFromScenario(tpl: ScenarioTemplate, experimentId?: st
   for (const seed of tpl.sessions) {
     const action: UserAction = { t: 'create-session', id: seed.id, name: seed.name, text: seed.text, color: seed.color };
     s = applyAction(s, action);
+  }
+  if (tpl.rangeMode) {
+    s = applyAction(s, {
+      t: 'set-range-mode',
+      granularity: tpl.rangeMode,
+      bucketWidth: tpl.rangeBucketWidth ?? 100,
+    });
   }
   return s;
 }

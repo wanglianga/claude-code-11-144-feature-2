@@ -32,6 +32,8 @@ function sourceText(src: NonNullable<Execution['locals'][string]['source']>): { 
       return { text: `读自已提交 提交 #${src.commitSeq}（执行 #${src.execId}）`, cls: 'src-committed' };
     case 'self':
       return { text: `读自本事务私有写（执行 #${src.execId}）`, cls: 'src-self' };
+    case 'scan':
+      return { text: `来自 SCAN #${src.scanId} 的键值集合（见右侧「范围锁/扫描」）`, cls: 'src-scan' };
   }
 }
 
@@ -103,6 +105,30 @@ export function SessionPanel({ controller, sessionId }: { controller: LabControl
 
   const locals = Object.values(exec?.locals ?? {});
   const writes = Object.values(exec?.writeSet ?? {}).sort((a, b) => a.key - b.key);
+  const scanById = new Map(state.scanResults.map((sc) => [sc.id, sc]));
+  const execScans = (exec?.scanIds ?? [])
+    .map((id) => scanById.get(id))
+    .filter((sc): sc is NonNullable<typeof sc> => !!sc)
+    .sort((a, b) => a.id - b.id);
+
+  const renderCellValue = (v: (typeof locals)[number]['value']) => {
+    if (v.kind === 'int') return <span className="num">{v.value}</span>;
+    if (v.kind === 'missing') return <span className="missing-badge">缺失值</span>;
+    const sc = scanById.get(v.scanId);
+    return (
+      <span className="scan-var-badge" title={`SCAN #${v.scanId}：[${sc?.l},${sc?.r})，${sc?.keys.length ?? 0} 个键`}>
+        扫描集合 · {sc?.keys.length ?? 0} 键
+      </span>
+    );
+  };
+
+  const renderExpr = (w: (typeof writes)[number]) => {
+    if (w.op === 'delete') return <span className="delete-tombstone">DELETE 墓碑</span>;
+    const e = w.expr;
+    if (!e) return <span className="muted">—</span>;
+    if (e.kind === 'lit') return `字面量 ${e.value}`;
+    return `${e.varName} ${e.delta >= 0 ? '+' : '-'} ${Math.abs(e.delta)}`;
+  };
 
   return (
     <section className="session-panel">
@@ -212,7 +238,8 @@ export function SessionPanel({ controller, sessionId }: { controller: LabControl
             </div>
           )}
           <div className="dsl-help">
-            语法：<code>BEGIN</code> · <code>GET 键 -&gt; 变量</code> · <code>PUT 键 = 整数</code> · <code>PUT 键 = 变量 [+|-] 常数</code> · <code>COMMIT</code> · <code>ABORT</code>；<code>#</code> 为注释。
+            语法：<code>BEGIN</code> · <code>GET 键 -&gt; 变量</code> · <code>SCAN l r [-&gt; 变量]</code>（[l,r)，0≤l&lt;r≤10000）·{' '}
+            <code>INSERT 键 = 整数/变量</code>（键不存在才成功）· <code>DELETE 键</code>（存在才删除）· <code>PUT 键 = 整数/变量[+|-常数]</code> · <code>COMMIT</code> · <code>ABORT</code>；<code>#</code> 为注释。
           </div>
         </div>
       </div>
@@ -231,13 +258,7 @@ export function SessionPanel({ controller, sessionId }: { controller: LabControl
                 {locals.map((v) => (
                   <tr key={v.name}>
                     <td className="mono strong">{v.name}</td>
-                    <td>
-                      {v.value.kind === 'int' ? (
-                        <span className="num">{v.value.value}</span>
-                      ) : (
-                        <span className="missing-badge">缺失值</span>
-                      )}
-                    </td>
+                    <td>{renderCellValue(v.value)}</td>
                     <td>{v.source && <span className={`source-chip ${sourceText(v.source).cls}`}>{sourceText(v.source).text}</span>}</td>
                   </tr>
                 ))}
@@ -259,8 +280,18 @@ export function SessionPanel({ controller, sessionId }: { controller: LabControl
                 {writes.map((w) => (
                   <tr key={w.key} className={exec?.status === 'aborted' ? 'row-discarded' : ''}>
                     <td className="mono">{w.key}</td>
-                    <td className="num strong">{w.value}</td>
-                    <td className="mono small">{w.expr.kind === 'lit' ? `字面量 ${w.expr.value}` : `${w.expr.varName} ${w.expr.delta >= 0 ? '+' : '-'} ${Math.abs(w.expr.delta)}`}</td>
+                    <td className="num strong">
+                      {w.op === 'delete' ? (
+                        <span className="delete-tombstone">删除（墓碑）</span>
+                      ) : (
+                        <>
+                          {w.value}
+                          {w.op === 'insert' && <span className="op-tag op-insert">INSERT</span>}
+                          {w.op === 'put' && <span className="op-tag op-put">PUT</span>}
+                        </>
+                      )}
+                    </td>
+                    <td className="mono small">{renderExpr(w)}</td>
                     <td>
                       {exec?.status === 'committed' ? (
                         <span className="state-tag tag-committed">已提交 #{exec.commitSeq}</span>
@@ -277,6 +308,33 @@ export function SessionPanel({ controller, sessionId }: { controller: LabControl
           )}
         </div>
       </div>
+
+      {execScans.length > 0 && (
+        <div className="card session-scans-card">
+          <div className="card-title">
+            本事务的 SCAN 谓词结果（{execScans.length} 次）
+            <span className="card-hint">原范围 / 实际保护 / 逐键结果；完整追踪见右侧「范围锁 / 扫描」页签</span>
+          </div>
+          <div className="session-scan-list">
+            {execScans.map((sc) => (
+              <div className="session-scan-row" key={sc.id}>
+                <span className="scan-id">SCAN #{sc.id}</span>
+                <code className="predicate-chip">[{sc.l}, {sc.r})</code>
+                <span className="scan-mode-tag">{sc.granularity === 'bucket' ? `桶 W=${sc.bucketWidth} → ${sc.actualIntervals.map((i) => `[${i.lo},${i.hi})`).join('+')}` : '精确保护'}</span>
+                <span className="scan-entry-list">
+                  {sc.entries.length === 0 ? (
+                    <span className="empty-result-badge">空集（谓词保护保留至结束）</span>
+                  ) : (
+                    sc.entries.map((e) => (
+                      <code className="scan-entry" key={e.key}>{e.key}={e.value}</code>
+                    ))
+                  )}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {exec?.status === 'aborted' && (
         <div className="card aborted-work-card">

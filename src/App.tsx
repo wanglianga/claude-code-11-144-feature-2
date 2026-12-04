@@ -5,12 +5,14 @@ import { Sidebar } from './ui/Sidebar';
 import { SessionPanel } from './ui/SessionPanel';
 import { GuideBar } from './ui/GuideBar';
 import { WaitGraph, LockBoard } from './ui/WaitGraph';
+import { RangePanel } from './ui/RangePanel';
 import { TablePanel, TracePanel, LabPanel } from './ui/Panels';
 
-type RightTab = 'graph' | 'table' | 'trace' | 'lab';
+type RightTab = 'graph' | 'range' | 'table' | 'trace' | 'lab';
 
 const TABS: { key: RightTab; label: string }[] = [
-  { key: 'graph', label: '等待图 / 锁' },
+  { key: 'graph', label: '等待图 / 记录锁' },
+  { key: 'range', label: '范围锁 / 扫描' },
   { key: 'table', label: '数据表 / 溯源' },
   { key: 'trace', label: '运行轨迹' },
   { key: 'lab', label: '裁决 / 导出 / 存储' },
@@ -48,6 +50,7 @@ export default function App() {
   }
 
   const waitingCount = Object.values(state.locks).reduce((n, l) => n + l.queue.length, 0);
+  const rangeWaitingCount = state.rangeLocks.queue.length;
   const abortedCount = Object.values(state.executions).filter((e) => e.status === 'aborted').length;
 
   return (
@@ -102,6 +105,7 @@ export default function App() {
               >
                 {t.label}
                 {t.key === 'graph' && waitingCount > 0 && <span className="tab-badge tab-badge-wait">{waitingCount}</span>}
+                {t.key === 'range' && rangeWaitingCount > 0 && <span className="tab-badge tab-badge-wait">{rangeWaitingCount}</span>}
                 {t.key === 'trace' && <span className="tab-badge">{state.trajectory.length}</span>}
                 {t.key === 'lab' && abortedCount > 0 && <span className="tab-badge tab-badge-abort">{abortedCount}</span>}
               </button>
@@ -114,6 +118,7 @@ export default function App() {
                 <LockBoard state={state} />
               </div>
             )}
+            {tab === 'range' && <RangePanel state={state} controller={controller} onSelectSession={setSelectedSession} />}
             {tab === 'table' && <TablePanel state={state} />}
             {tab === 'trace' && <TracePanel state={state} />}
             {tab === 'lab' && <LabPanel controller={controller} />}

@@ -86,6 +86,69 @@ function guideDone(tplId: string, s: ExperimentState, index: number): boolean {
       ];
       return !!checks[index];
     }
+    case 'range-predicate-lock': {
+      const scansOf = (sid: string) => s.scanResults.filter((x) => x.sessionId === sid);
+      const bucketScan = (sid: string) => scansOf(sid).some((sc) => sc.granularity === 'bucket');
+      const rangeEdges = (e: (typeof s.trajectory)[number]) =>
+        ((e.data as { edges?: { scope?: string }[] } | undefined)?.edges ?? []);
+      const checks: boolean[] = [
+        // 0-10 核心时序（精确）
+        hasEvent(s, 't1', 'begin'),
+        scansOf('t1')[0]?.l === 10 && scansOf('t1')[0]?.r === 20 && scansOf('t1')[0]?.empty === true,
+        hasEvent(s, 't2', 'begin'),
+        s.trajectory.some((e) => e.sessionId === 't2' && e.kind === 'wait-enqueue' && e.data && (e.data as { range?: boolean }).range),
+        hasEvent(s, 't3', 'begin'),
+        hasEvent(s, 't3', 'insert-private', 25) && !s.trajectory.some((e) => e.sessionId === 't3' && e.kind === 'wait-enqueue'),
+        s.commits.some((c) => c.sessionId === 't3' && c.writes.some((w) => w.key === 25 && w.to === 250)),
+        scansOf('t1').length >= 2 && scansOf('t1').every((sc) => sc.entries.length === 0),
+        s.commits.some((c) => c.sessionId === 't1'),
+        hasEvent(s, 't2', 'insert-private', 15),
+        s.commits.some((c) => c.sessionId === 't2' && c.writes.some((w) => w.key === 15 && w.to === 150)),
+        // 11-14 端点 r
+        scansOf('er-scan').length >= 1,
+        hasEvent(s, 'er-ins', 'insert-private', 200) &&
+          !s.trajectory.some((e) => e.sessionId === 'er-ins' && e.kind === 'wait-enqueue'),
+        scansOf('er-scan')[1]?.entries.length === 0 && !(scansOf('er-scan')[1]?.keys ?? []).includes(200),
+        s.commits.some((c) => c.sessionId === 'er-scan'),
+        // 15-19 端点 l
+        scansOf('el-scan').length >= 1,
+        s.trajectory.some((e) => e.sessionId === 'el-ins' && e.kind === 'wait-enqueue'),
+        scansOf('el-scan')[1]?.entries.length === 0,
+        s.commits.some((c) => c.sessionId === 'el-scan'),
+        s.commits.some((c) => c.sessionId === 'el-ins' && c.writes.some((w) => w.key === 300)),
+        // 20-23 范围升级①（同事务重入）
+        scansOf('up1').length >= 1,
+        hasEvent(s, 'up1', 'insert-private', 550) &&
+          s.trajectory.some((e) => e.sessionId === 'up1' && e.kind === 'lock-upgrade-granted'),
+        scansOf('up1')[1]?.entries.some((e) => e.key === 550 && e.value === 5500) === true,
+        s.commits.some((c) => c.sessionId === 'up1' && c.writes.some((w) => w.key === 550)),
+        // 24-31 范围升级②（竞争成环 + 失败改脚本）
+        scansOf('up2a').length >= 1,
+        scansOf('up2b').length >= 1,
+        s.trajectory.some((e) => e.sessionId === 'up2a' && e.kind === 'wait-enqueue'),
+        s.trajectory.some((e) => e.kind === 'cycle-detected') && sessionAborted(s, 'up2b', 'deadlock-victim'),
+        s.commits.some((c) => c.sessionId === 'up2a' && c.writes.some((w) => w.key === 750 && w.to === 1)),
+        sessionRestarted(s, 'up2b'),
+        s.trajectory.some((e) => e.sessionId === 'up2b' && e.kind === 'instr-rejected' && e.key === 750),
+        s.commits.some((c) => c.sessionId === 'up2b' && c.writes.some((w) => w.key === 750 && w.to === 2)),
+        // 32-38 粗桶对照（通常在重新载入的新实验中进行）
+        s.rangeLocks.granularity === 'bucket',
+        bucketScan('t1') &&
+          scansOf('t1').some(
+            (sc) => sc.granularity === 'bucket' && sc.actualIntervals.length === 1 && sc.actualIntervals[0].lo === 0 && sc.actualIntervals[0].hi === 100,
+          ),
+        s.trajectory.some(
+          (e) => e.sessionId === 't2' && e.kind === 'wait-enqueue' && rangeEdges(e).some((ed) => ed.scope === 'real'),
+        ),
+        s.trajectory.some(
+          (e) => e.sessionId === 't3' && e.kind === 'wait-enqueue' && rangeEdges(e).some((ed) => ed.scope === 'extra'),
+        ),
+        s.commits.some((c) => c.sessionId === 't1') && scansOf('t1').filter((sc) => sc.granularity === 'bucket').length >= 2,
+        s.commits.some((c) => c.sessionId === 't2' && c.writes.some((w) => w.key === 15)),
+        s.commits.some((c) => c.sessionId === 't3' && c.writes.some((w) => w.key === 25)),
+      ];
+      return !!checks[index];
+    }
     default:
       return false;
   }
@@ -169,6 +232,15 @@ export function GuideBar({
                       }}
                     >
                       中止
+                    </button>
+                  )}
+                  {g.action === 'range-mode' && (
+                    <button
+                      className={`btn btn-small ${state.rangeLocks.granularity === g.rangeMode ? 'btn-primary' : 'btn-ghost'}`}
+                      onClick={() => controller.setRangeMode(g.rangeMode ?? 'bucket', g.rangeBucketWidth ?? 100)}
+                      title="切换范围保护实现粒度（仅影响之后的新申请）"
+                    >
+                      {g.rangeMode === 'bucket' ? `切到宽 ${g.rangeBucketWidth ?? 100} 桶` : '切到精确区间'}
                     </button>
                   )}
                 </li>

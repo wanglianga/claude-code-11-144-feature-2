@@ -11,6 +11,7 @@
 
 import { parseScript, safeAdd } from './script';
 import {
+  analyzeRangeDependencies,
   buildWaitEdges,
   cycleNodes,
   dependencyAnalysis,
@@ -18,17 +19,35 @@ import {
   modesConflict,
   sessionNameOf,
 } from './graph';
+import {
+  computeScanView,
+  DEFAULT_BUCKET_WIDTH,
+  expandToBuckets,
+  intervalsOverlap,
+  pointInterval,
+  protectIntervals,
+  protectionCoversPredicate,
+  visibleCell,
+} from './range';
 import type {
   AdjudicationOutcome,
-  CellValue,
   CommitRecord,
   ExecStatus,
   Execution,
   ExperimentState,
   Instr,
+  Interval,
   LocalVar,
+  LockMode,
   PolicyKind,
+  ProvenanceEntry,
+  RangeGranularity,
+  RangeProtection,
+  RangeTarget,
+  RangeWaitRequest,
   ReadSource,
+  ScanResult,
+  ScalarCellValue,
   Session,
   StepOutcome,
   TraceEvent,
@@ -118,9 +137,16 @@ export function createExperiment(input: CreateExperimentInput): ExperimentState 
     sessions: [],
     executions: {},
     locks: {},
+    rangeLocks: {
+      granularity: 'precise',
+      bucketWidth: DEFAULT_BUCKET_WIDTH,
+      protections: [],
+      queue: [],
+    },
+    scanResults: [],
     trajectory: [],
     actionLog: [],
-    seq: { exec: 0, stamp: 0, commit: 0, wait: 0, event: 0, session: 0 },
+    seq: { exec: 0, stamp: 0, commit: 0, wait: 0, event: 0, session: 0, scan: 0, range: 0 },
   };
   const tableDesc = Object.entries(s.initialTable)
     .map(([k, v]) => `${s.keyLabels[k] ? `${s.keyLabels[k]}(键${k})` : `键${k}`}=${v}`)
@@ -163,6 +189,7 @@ function createExecution(s: ExperimentState, session: Session, restartOf: number
     pc: 0,
     locals: {},
     writeSet: {},
+    scanIds: [],
     waitRequestId: null,
     begun: false,
     createdAtEvent: s.seq.event,
@@ -218,7 +245,8 @@ function restartAction(s: ExperimentState, sessionId: string): StepOutcome {
 /**
  * 固定点唤醒：从每个键队列的队首开始按 FIFO 授予。
  * 队首不可授予时该键后续请求一律不处理（不得插队）。
- * 每次提交/中止释放锁后调用。
+ * 记录锁队首还要通过统一区间兼容判断（范围保护持有者 + 更早的区间队列申请）；
+ * 每轮同时泵范围锁全局 FIFO 队列。每次提交/中止释放锁后调用。
  */
 export function pumpLocks(s: ExperimentState): void {
   let progressed = true;
@@ -248,7 +276,7 @@ export function pumpLocks(s: ExperimentState): void {
           continue;
         }
 
-        const canGrant = q.isUpgrade
+        const localCanGrant = q.isUpgrade
           ? (() => {
               const h = lock.holders.find((x) => x.execId === q.execId);
               return (
@@ -258,6 +286,14 @@ export function pumpLocks(s: ExperimentState): void {
               );
             })()
           : lock.holders.every((h) => h.execId === q.execId || !modesConflict(q.mode, h.mode));
+
+        // 统一区间兼容：范围保护的实际区间交叠冲突，或更早的区间队列前序，也会挡住记录队首
+        const crossBlocked =
+          localCanGrant &&
+          dependencyAnalysis(s, q.execId, q.key, q.mode, q.isUpgrade, 0, q.enqueueSeq).some(
+            (e) => e.geometry !== undefined,
+          );
+        const canGrant = localCanGrant && !crossBlocked;
 
         if (!canGrant) break; // 队首被阻：后面的请求不能插队
 
@@ -286,16 +322,97 @@ export function pumpLocks(s: ExperimentState): void {
         progressed = true;
       }
     }
+
+    // 范围锁队列（一次 SCAN 多桶是单个申请，全有或全无；内部自行固定点授予）
+    if (pumpRangeQueue(s)) progressed = true;
   }
 }
 
-/** 释放某执行在所有键上的持锁，并取消其仍在队列中的申请 */
-function releaseExecLocks(s: ExperimentState, execId: number): { key: number; mode: string }[] {
-  const released: { key: number; mode: string }[] = [];
+/**
+ * 泵范围锁 FIFO 队列：按申请序扫描，申请的全部实际区间都无统一阻挡时原子授予
+ * （一次性加入一条 RangeProtection，绝不留下“半份扫描保护”）。
+ * 不与更早的交叠未决申请抢行；互不相交的申请可在同一轮各自授予。
+ */
+function pumpRangeQueue(s: ExperimentState): boolean {
+  let progressed = false;
+  let guard = 0;
+  let changed = true;
+  while (changed && guard++ < 1000) {
+    changed = false;
+    const queue = s.rangeLocks.queue;
+    for (let i = 0; i < queue.length; i++) {
+      const rq = queue[i];
+      const exec = s.executions[rq.execId];
+
+      if (!exec || exec.status === 'aborted' || exec.status === 'committed' || rq.status !== 'waiting') {
+        queue.splice(i, 1);
+        rq.status = 'cancelled';
+        emit(
+          s,
+          'stale-event',
+          `清理失效区间等待申请 #${rq.id}（执行 #${rq.execId} 已${exec ? exec.status : '不存在'}）：旧唤醒不作用于任何当前执行。`,
+          { execId: rq.execId, key: rq.key, data: { waitId: rq.id, range: true } },
+        );
+        changed = true;
+        progressed = true;
+        i -= 1;
+        continue;
+      }
+
+      const analysis = analyzeRangeDependencies(s, rq);
+      rq.edges = analysis;
+      if (analysis.length > 0) continue; // 仍有持锁冲突或前序阻挡
+
+      // 完整保护齐备 → 原子授予：整组区间作为一条保护落账
+      queue.splice(i, 1);
+      rq.status = 'granted';
+      const protection: RangeProtection = {
+        id: ++s.seq.range,
+        execId: rq.execId,
+        sessionId: rq.sessionId,
+        mode: rq.mode,
+        intervals: rq.intervals.map((iv) => ({ ...iv })),
+        semanticIntervals: rq.semanticIntervals.map((iv) => ({ ...iv })),
+        granularity: rq.granularity,
+        bucketWidth: rq.bucketWidth,
+        target: rq.target,
+        grantedEventSeq: s.seq.event,
+      };
+      s.rangeLocks.protections.push(protection);
+      exec.waitRequestId = null;
+      if (exec.status === 'waiting') exec.status = 'running';
+
+      const rangeDesc = rq.target.kind === 'scan'
+        ? `SCAN [${rq.target.predicate?.lo}, ${rq.target.predicate?.hi})`
+        : `键 ${rq.target.key ?? rq.key} 的 [${rq.key}, ${rq.key + 1})`;
+      emit(
+        s,
+        rq.isUpgrade ? 'lock-upgrade-granted' : 'wait-granted',
+        rq.isUpgrade
+          ? `FIFO 唤醒：区间升级申请 #${rq.id}（执行 #${rq.execId}，${rangeDesc}）的排他保护已完整授予；其原共享谓词保护按两阶段锁保留到事务结束。阻塞指令仍停在 PC=${rq.atPc}，再单步完成。`
+          : `FIFO 唤醒：区间申请 #${rq.id}（执行 #${rq.execId}，${rq.mode}，${rangeDesc}，实际保护 ${rq.intervals
+              .map((iv) => `[${iv.lo},${iv.hi})`)
+              .join('+')}，申请序 ${rq.enqueueSeq}）已取得覆盖完整谓词的保护；阻塞指令仍停在 PC=${rq.atPc}，再单步计算结果。`,
+        { sessionId: rq.sessionId, execId: rq.execId, key: rq.key, data: { waitId: rq.id, range: true, intervals: rq.intervals } },
+      );
+      changed = true;
+      progressed = true;
+      break; // 状态已变，从头重扫以保证依赖新鲜与 FIFO
+    }
+  }
+  return progressed;
+}
+
+/** 释放某执行在所有记录键上的持锁、其范围保护，并取消它仍在队列中的全部申请 */
+function releaseExecLocks(
+  s: ExperimentState,
+  execId: number,
+): { record: { key: number; mode: string }[]; range: string[] } {
+  const recordReleased: { key: number; mode: string }[] = [];
   for (const lock of Object.values(s.locks)) {
     lock.holders = lock.holders.filter((h) => {
       if (h.execId === execId) {
-        released.push({ key: lock.key, mode: h.mode });
+        recordReleased.push({ key: lock.key, mode: h.mode });
         return false;
       }
       return true;
@@ -316,7 +433,43 @@ function releaseExecLocks(s: ExperimentState, execId: number): { key: number; mo
       });
     }
   }
-  return released;
+
+  // 范围保护：该执行持有的全部区间保护（含一个 SCAN 的多桶整组）立即释放
+  const rangeReleased: string[] = [];
+  const keptProtections: RangeProtection[] = [];
+  for (const p of s.rangeLocks.protections) {
+    if (p.execId === execId) {
+      const desc =
+        p.target.kind === 'scan'
+          ? `SCAN[${p.target.predicate?.lo},${p.target.predicate?.hi})`
+          : `键${p.target.key ?? p.intervals[0]?.lo ?? '?'}[${p.target.key ?? p.intervals[0]?.lo ?? 0},${(p.target.key ?? p.intervals[0]?.lo ?? 0) + 1})`;
+      rangeReleased.push(`${p.mode} ${desc}${p.intervals.length > 1 ? `×${p.intervals.length}桶` : ''}`);
+    } else {
+      keptProtections.push(p);
+    }
+  }
+  s.rangeLocks.protections = keptProtections;
+
+  // 区间等待队列：撤销该执行所有未决区间申请（多桶申请是一个整体，不会留半份）
+  if (s.rangeLocks.queue.some((q) => q.execId === execId && q.status === 'waiting')) {
+    s.rangeLocks.queue = s.rangeLocks.queue.filter((q) => {
+      if (q.execId === execId && q.status === 'waiting') {
+        q.status = 'cancelled';
+        emit(
+          s,
+          'wait-cancelled',
+          `执行 #${execId} 已结束，其区间等待申请 #${q.id}（${q.target.kind}，实际保护 ${q.intervals
+            .map((iv) => `[${iv.lo},${iv.hi})`)
+            .join('+')}）整体撤销；未获完整保护的扫描不会产出结果。`,
+          { execId, key: q.key, data: { waitId: q.id, range: true } },
+        );
+        return false;
+      }
+      return true;
+    });
+  }
+
+  return { record: recordReleased, range: rangeReleased };
 }
 
 interface LockAttempt {
@@ -411,6 +564,144 @@ function requestLock(
 }
 
 // ---------------------------------------------------------------------------
+// 范围（谓词）锁申请：SCAN 的 S 谓词保护与 INSERT/DELETE/PUT 点键的 X 区间保护
+// ---------------------------------------------------------------------------
+
+interface RangeLockAttempt {
+  outcome: 'granted' | 'queued';
+  request?: RangeWaitRequest;
+  /** wait-die 裁决中本申请的请求者被判定立即中止 */
+  died?: boolean;
+  adjudication?: AdjudicationOutcome;
+}
+
+interface RangeLockRequestParams {
+  mode: LockMode;
+  /** 原始语义区间（SCAN=[l,r)；点指令=[k,k+1)） */
+  semantic: Interval;
+  granularity: RangeGranularity;
+  bucketWidth: number;
+  target: RangeTarget;
+  instrIndex: number;
+  /** 同事务已持重叠 S 保护而申请 X：按范围升级处理（保留原谓词 S 保护） */
+  isUpgrade?: boolean;
+}
+
+/**
+ * 申请范围保护。实际区间按粒度扩张（精确 / 固定宽度桶）；
+ * 依赖分析使用统一兼容判断（记录锁 + 范围保护 + 双方 FIFO 前序）。
+ * 无可阻挡者时一次性授予整组区间；否则把“整组区间”作为单个申请入全局 FIFO 队列，
+ * 等待期间不持有任何部分保护，因此不会出现半份可见扫描。
+ */
+function requestRangeLock(s: ExperimentState, exec: Execution, p: RangeLockRequestParams): RangeLockAttempt {
+  const actual = protectIntervals(p.semantic, p.granularity, p.bucketWidth);
+  const nextSeq = s.seq.wait + 1;
+  const analysis = analyzeRangeDependencies(s, {
+    execId: exec.execId,
+    mode: p.mode,
+    isUpgrade: !!p.isUpgrade,
+    intervals: actual.intervals,
+    semanticIntervals: [{ ...p.semantic }],
+    enqueueSeq: nextSeq,
+    key: p.semantic.lo,
+  });
+
+  if (analysis.length === 0) {
+    const protection: RangeProtection = {
+      id: ++s.seq.range,
+      execId: exec.execId,
+      sessionId: exec.sessionId,
+      mode: p.mode,
+      intervals: actual.intervals.map((iv) => ({ ...iv })),
+      semanticIntervals: [{ ...p.semantic }],
+      granularity: p.granularity,
+      bucketWidth: p.bucketWidth,
+      target: p.target,
+      grantedEventSeq: s.seq.event,
+    };
+    s.rangeLocks.protections.push(protection);
+    emit(
+      s,
+      p.isUpgrade ? 'lock-upgrade-granted' : 'lock-granted',
+      p.isUpgrade
+        ? `执行 #${exec.execId}（${sessionNameOf(s, exec.sessionId)}）的范围升级立即获准：其原共享谓词保护继续保留，新增 ${p.mode} 区间保护 ${actual.intervals
+            .map((iv) => `[${iv.lo},${iv.hi})`)
+            .join('+')}（同事务可重入/升级，不自我冲突）。`
+        : `执行 #${exec.execId}（${sessionNameOf(s, exec.sessionId)}）取得 ${p.mode} 范围保护：原谓词 [${p.semantic.lo},${p.semantic.hi}) → 实际保护 ${actual.intervals
+            .map((iv) => `[${iv.lo},${iv.hi})`)
+            .join('+')}（${p.granularity === 'bucket' ? `宽 ${p.bucketWidth} 桶扩张` : '精确半开区间'}），立即授予。`,
+      {
+        sessionId: exec.sessionId,
+        execId: exec.execId,
+        key: p.semantic.lo,
+        data: { range: true, intervals: actual.intervals, semantic: p.semantic, upgrade: !!p.isUpgrade },
+      },
+    );
+    return { outcome: 'granted' };
+  }
+
+  const req: RangeWaitRequest = {
+    id: ++s.seq.wait,
+    execId: exec.execId,
+    sessionId: exec.sessionId,
+    key: p.semantic.lo,
+    mode: p.mode,
+    isUpgrade: !!p.isUpgrade,
+    intervals: actual.intervals.map((iv) => ({ ...iv })),
+    semanticIntervals: [{ ...p.semantic }],
+    granularity: p.granularity,
+    bucketWidth: p.bucketWidth,
+    target: p.target,
+    atPc: p.instrIndex,
+    enqueueSeq: s.seq.wait,
+    status: 'waiting',
+    edges: analysis,
+  };
+  s.rangeLocks.queue.push(req);
+  exec.waitRequestId = req.id;
+  exec.status = 'waiting';
+  exec.blockedPc = p.instrIndex;
+
+  const realCount = analysis.filter((e) => e.scope === 'real').length;
+  const extraCount = analysis.filter((e) => e.scope === 'extra').length;
+  const depText = analysis
+    .map((e) => `#${e.toExecId}（${e.reason === 'holder-conflict' ? '持锁冲突' : '队列在前'}${e.scope === 'extra' ? '·粗桶额外' : e.scope === 'real' ? '·语义真正' : ''}）`)
+    .join('、');
+  emit(
+    s,
+    'wait-enqueue',
+    `执行 #${exec.execId}（${sessionNameOf(s, exec.sessionId)}）的${p.isUpgrade ? '范围升级' : ` ${p.mode} 范围`}申请被阻塞，进入区间等待队列 #${req.id}（申请序 ${req.enqueueSeq}，PC 停在第 ${p.instrIndex + 1} 条）。` +
+      `原谓词/语义区间 [${p.semantic.lo},${p.semantic.hi})，实际申请保护 ${req.intervals.map((iv) => `[${iv.lo},${iv.hi})`).join('+')}。` +
+      `全部阻挡：${depText || '无'}；其中真正语义冲突 ${realCount} 条、粗桶碰撞额外阻挡 ${extraCount} 条。未取得完整保护前不计算/返回扫描结果。`,
+    {
+      sessionId: exec.sessionId,
+      execId: exec.execId,
+      key: req.key,
+      data: { requestId: req.id, range: true, edges: analysis, realCount, extraCount },
+    },
+  );
+
+  if (s.policy === 'wait-die') {
+    const decision = waitDieDecision(s, req, analysis);
+    if (decision) {
+      const abortOutcome = abortExecInPlace(s, exec.sessionId, {
+        reason: `wait-die 中止：执行 #${exec.execId} 开始戳 t=${exec.startStamp} 为较新事务，其依赖的更老阻挡者 #${decision.blockerExecId}（t=${decision.blockerStamp}）存在，按规则新事务立即死亡回退`,
+        kind: 'victim',
+        adjudication: decision.outcome,
+      });
+      void abortOutcome;
+      return { outcome: 'queued', request: req, died: true, adjudication: decision.outcome };
+    }
+  }
+  return { outcome: 'queued', request: req };
+}
+
+/** 查找某执行在指定指令下标上已授予的范围保护（阻塞唤醒后续跑 / 失败后原地重试） */
+function findOwnedRangeProtection(s: ExperimentState, execId: number, instrIndex: number): RangeProtection | undefined {
+  return s.rangeLocks.protections.find((p) => p.execId === execId && p.target.instrIndex === instrIndex);
+}
+
+// ---------------------------------------------------------------------------
 // 裁决：Wait-Die
 // ---------------------------------------------------------------------------
 
@@ -420,7 +711,11 @@ interface WaitDieDecision {
   outcome: AdjudicationOutcome;
 }
 
-function waitDieDecision(s: ExperimentState, req: WaitRequest, edges: WaitEdge[]): WaitDieDecision | null {
+type AgeCheckableRequest = Pick<WaitRequest, 'id' | 'execId' | 'key' | 'edges'> & {
+  ageCheck?: WaitRequest['ageCheck'];
+};
+
+function waitDieDecision(s: ExperimentState, req: AgeCheckableRequest, edges: WaitEdge[]): WaitDieDecision | null {
   const requester = s.executions[req.execId];
   const requesterStamp = requester.startStamp;
   const blockers = edges
@@ -567,10 +862,17 @@ interface AbortOptions {
 
 function summarizeWork(exec: Execution): { instructions: number; reads: string[]; writes: string[] } {
   const reads = Object.values(exec.locals).map((v) => {
-    const val = v.value.kind === 'int' ? String(v.value.value) : '缺失';
+    const val =
+      v.value.kind === 'int'
+        ? String(v.value.value)
+        : v.value.kind === 'missing'
+          ? '缺失'
+          : `SCAN#${v.value.scanId}集合`;
     return `${v.name}=${val}`;
   });
-  const writes = Object.values(exec.writeSet).map((w) => `键${w.key}→${w.value}`);
+  const writes = Object.values(exec.writeSet).map((w) =>
+    w.op === 'delete' ? `键${w.key}→删除墓碑` : `键${w.key}→${w.value}${w.op === 'insert' ? '(插入)' : ''}`,
+  );
   return { instructions: exec.stepsExecuted, reads, writes };
 }
 
@@ -606,13 +908,17 @@ function abortExecInPlace(s: ExperimentState, sessionId: string, opts: AbortOpti
   const released = releaseExecLocks(s, exec.execId);
   pumpLocks(s);
 
+  const recordDesc = released.record.map((r) => `键${r.key}:${r.mode}`).join('、');
+  const rangeDesc = released.range.join('、');
+  const allDesc = [recordDesc, rangeDesc].filter(Boolean).join('；');
+  const totalCount = released.record.length + released.range.length;
   return {
     ok: true,
     kind: 'aborted',
     sessionId,
     execId: exec.execId,
     reason: opts.reason,
-    message: `执行 #${exec.execId} 已中止并释放 ${released.length} 把锁（${released.map((r) => `键${r.key}:${r.mode}`).join('、') || '无'}）；可在该会话点击「重新启动」以新执行编号重跑（沿用开始戳 t=${exec.startStamp}）。`,
+    message: `执行 #${exec.execId} 已中止并释放 ${totalCount} 组保护（${allDesc || '无'}）；区间等待申请已整体撤销、旧唤醒不会泄漏。可在该会话点击「重新启动」以新执行编号重跑（沿用开始戳 t=${exec.startStamp}）。`,
   };
 }
 
@@ -643,12 +949,18 @@ function evaluateExpr(expr: Instr['expr'], locals: Record<string, LocalVar>): Ev
   }
   const lv = locals[expr.varName];
   if (!lv) {
-    return { ok: false, message: `局部变量 ${expr.varName} 尚未由 GET 赋值，不能参与加法` };
+    return { ok: false, message: `局部变量 ${expr.varName} 尚未由 GET/SCAN 赋值，不能参与加法` };
+  }
+  if (lv.value.kind === 'scan') {
+    return {
+      ok: false,
+      message: `变量 ${expr.varName} 是 SCAN 返回的键值集合，不是整数标量，不能参与加法；请用 GET 读取具体键，或在 PUT/INSERT 中改用整数字面量。`,
+    };
   }
   if (lv.value.kind === 'missing') {
     return {
       ok: false,
-      message: `变量 ${expr.varName} 持有“缺失值”（其所读键在表中不存在）。缺失是独立状态，不能当作 0 参与加法；该 PUT 被拒绝，请先读取存在的键或改用整数字面量。`,
+      message: `变量 ${expr.varName} 持有“缺失值”（其所读键在表中不存在）。缺失是独立状态，不能当作 0 参与加法；该写指令被拒绝，请先读取存在的键或改用整数字面量。`,
     };
   }
   const r = safeAdd(lv.value.value, expr.delta);
@@ -656,7 +968,7 @@ function evaluateExpr(expr: Instr['expr'], locals: Record<string, LocalVar>): Ev
   return { ok: true, value: r.value };
 }
 
-function readCommitted(s: ExperimentState, key: number): { value: CellValue; source: ReadSource } {
+function readCommitted(s: ExperimentState, key: number): { value: ScalarCellValue; source: ReadSource } {
   const k = String(key);
   if (Object.prototype.hasOwnProperty.call(s.values, k)) {
     const value = s.values[k] as number;
@@ -744,6 +1056,17 @@ function stepInPlace(s: ExperimentState, sessionId: string): StepOutcome {
       break;
     }
 
+    case 'SCAN': {
+      outcome = handleScan(s, session, exec, ins);
+      break;
+    }
+
+    case 'INSERT':
+    case 'DELETE': {
+      outcome = handlePointMutation(s, session, exec, ins);
+      break;
+    }
+
     case 'PUT': {
       outcome = handlePut(s, session, exec, ins);
       break;
@@ -788,12 +1111,12 @@ function stepInPlace(s: ExperimentState, sessionId: string): StepOutcome {
   return outcome;
 }
 
-function findRequest(s: ExperimentState, waitId: number): WaitRequest | undefined {
+function findRequest(s: ExperimentState, waitId: number): WaitRequest | RangeWaitRequest | undefined {
   for (const lock of Object.values(s.locks)) {
     const q = lock.queue.find((x) => x.id === waitId);
     if (q) return q;
   }
-  return undefined;
+  return s.rangeLocks.queue.find((q) => q.id === waitId);
 }
 
 function handleGet(s: ExperimentState, session: Session, exec: Execution, ins: Instr): StepOutcome {
@@ -876,6 +1199,319 @@ function handleGet(s: ExperimentState, session: Session, exec: Execution, ins: I
   return executedOutcome(sessionId, exec, `GET ${key}→${varName}：读到 ${shown}（${read.value.kind === 'missing' ? '缺失值' : '已提交值'}）`);
 }
 
+// ---------------------------------------------------------------------------
+// SCAN：先取得覆盖整个谓词的共享范围保护，再计算结果（空结果也保留谓词保护）
+// ---------------------------------------------------------------------------
+
+function handleScan(s: ExperimentState, session: Session, exec: Execution, ins: Instr): StepOutcome {
+  const sessionId = session.id;
+  const l = ins.l!;
+  const r = ins.r!;
+
+  // 1) 保护获取：
+  //    a) 阻塞申请被 FIFO 授予后的续跑（按指令下标找到刚授予的保护）；
+  //    b) 同事务可重入：本事务已持有覆盖整个谓词的 S/X 范围保护（如第一次 SCAN 后第二次 SCAN），
+  //       直接复用，不再申请、也不排在其他事务的等待申请之后——与 GET 命中已持锁同语义。
+  let protection = findOwnedRangeProtection(s, exec.execId, ins.index);
+  if (!protection) {
+    protection = s.rangeLocks.protections.find(
+      (p) =>
+        p.execId === exec.execId &&
+        (p.mode === 'S' || p.mode === 'X') &&
+        protectionCoversPredicate(p.intervals, l, r),
+    );
+  }
+  const reused = !!protection && !findOwnedRangeProtection(s, exec.execId, ins.index);
+  if (!protection) {
+    const granularity: RangeGranularity = s.rangeLocks.granularity;
+    const bucketWidth = s.rangeLocks.bucketWidth;
+    const semantic: Interval = { lo: l, hi: r };
+    const target: RangeTarget = {
+      kind: 'scan',
+      semantic: { ...semantic },
+      predicate: { ...semantic },
+      instrIndex: ins.index,
+      varName: ins.varName,
+    };
+    const attempt = requestRangeLock(s, exec, {
+      mode: 'S',
+      semantic,
+      granularity,
+      bucketWidth,
+      target,
+      instrIndex: ins.index,
+    });
+    if (attempt.outcome === 'queued') {
+      if (attempt.died && exec.status === 'aborted') {
+        return {
+          ok: true,
+          kind: 'aborted',
+          sessionId,
+          execId: exec.execId,
+          reason: exec.abortReason ?? 'wait-die',
+          message: `SCAN [${l},${r}) 的范围申请触发 Wait-Die：执行 #${exec.execId} 被中止。`,
+        };
+      }
+      return {
+        ok: true,
+        kind: 'blocked',
+        sessionId,
+        execId: exec.execId,
+        waitId: attempt.request!.id,
+        message: `SCAN [${l},${r}) 阻塞：等待覆盖整个谓词的共享范围保护（区间队列申请 #${attempt.request!.id}），PC 停在该指令；未取得完整保护前不计算、不返回结果。`,
+      };
+    }
+    protection = findOwnedRangeProtection(s, exec.execId, ins.index)!;
+  }
+
+  // 2) 完整保护在手，按当前可见视图（已提交表 + 本事务私有写/墓碑覆盖）计算升序集合
+  const { entries, privateOverlay } = computeScanView(s, exec, l, r);
+  const scanId = ++s.seq.scan;
+  if (protection.target.scanId == null) protection.target.scanId = scanId;
+  const bucketIndexes =
+    protection.granularity === 'bucket' ? expandToBuckets({ lo: l, hi: r }, protection.bucketWidth).buckets : [];
+  const scan: ScanResult = {
+    id: scanId,
+    eventSeq: 0,
+    execId: exec.execId,
+    sessionId,
+    instrIndex: ins.index,
+    line: ins.line,
+    l,
+    r,
+    varName: ins.varName,
+    granularity: protection.granularity,
+    bucketWidth: protection.bucketWidth,
+    actualIntervals: protection.intervals.map((iv) => ({ ...iv })),
+    bucketIndexes,
+    entries,
+    keys: entries.map((e) => e.key),
+    privateOverlay,
+    empty: entries.length === 0,
+  };
+
+  const protectionDesc =
+    protection.granularity === 'bucket'
+      ? `宽 ${protection.bucketWidth} 桶扩张后的实际保护 ${scan.actualIntervals.map((iv) => `[${iv.lo},${iv.hi})`).join('+')}`
+      : `精确半开区间 [${l},${r})`;
+  const ev = emit(
+    s,
+    'scan-result',
+    `SCAN [${l},${r})${ins.varName ? ` → 变量 ${ins.varName}` : ''}：${
+      reused ? '复用本事务已持有且覆盖整个谓词的范围保护（同事务可重入，不重复申请、不排队）；' : '先取得覆盖整个谓词的 ' + protection.mode + ' 范围保护（' + protectionDesc + '），'
+    }再按键升序计算，得到 ${entries.length} 个键值：${
+      entries.map((e) => `${e.key}=${e.value}`).join('，') || '空集'
+    }。` +
+      (entries.length === 0
+        ? ' 结果为空，但谓词保护仍保留到本事务 COMMIT/ABORT；期间任何落入 [l,r) 的 INSERT/DELETE/PUT 都与本次扫描逻辑冲突（端点相接除外）。'
+        : ' 扫描结果与谓词保护、本事务私写覆盖已独立留存，可在「范围锁」页签点击本次扫描追溯原范围与私写。'),
+    { sessionId, execId: exec.execId, key: l, data: { ...scan, reused } },
+  );
+  scan.eventSeq = ev.seq;
+  s.scanResults.push(scan);
+  exec.scanIds.push(scanId);
+  exec.eventSeqs.push(ev.seq);
+
+  if (ins.varName) {
+    const source: ReadSource = { kind: 'scan', scanId };
+    exec.locals[ins.varName] = { name: ins.varName, value: { kind: 'scan', scanId }, source, atEvent: ev.seq };
+  }
+  exec.instructionError = undefined;
+  exec.pc += 1;
+  exec.stepsExecuted += 1;
+  const shown = entries.length ? `{${entries.map((e) => `${e.key}:${e.value}`).join(', ')}}` : '空集（0 键）';
+  return executedOutcome(sessionId, exec, `SCAN [${l},${r}) → ${shown}；共享谓词保护已持有至事务结束`);
+}
+
+// ---------------------------------------------------------------------------
+// INSERT / DELETE：点键 [k,k+1) 排他范围保护 + 存在性前置条件
+// ---------------------------------------------------------------------------
+
+/** 失败指令的统一说明：PC 保持、不静默转换、给出可改脚本后重跑的路径 */
+function preconditionFailureMessage(op: 'insert' | 'delete', key: number, instrIndex: number, detail: string): string {
+  if (op === 'insert') {
+    return (
+      `INSERT 失败：${detail} INSERT 只在当前可见键不存在时成功，不会静默当作 PUT/更新，也不会重复插入；` +
+      `本指令保持 PC=${instrIndex + 1} 不动，已取得的 [${key},${key + 1}) 排他保护按两阶段锁持有到事务结束。` +
+      `可修改脚本生成新实验：若本意是修改已有键，把该行改为「PUT ${key} = …」；若要插入新键，请改用 0..9999 中当前不存在的键。` +
+      `然后点「⛔ 主动中止」再点「↻ 重新启动」——当前执行使用启动时的脚本快照，中途编辑不会改变它，重启后的新执行才使用新脚本。`
+    );
+  }
+  return (
+    `DELETE 失败：${detail} DELETE 只在当前可见键存在时删除，不会静默空操作，也不会偷偷改成插入/更新；` +
+    `本指令保持 PC=${instrIndex + 1} 不动，[${key},${key + 1}) 排他保护仍持有。` +
+    `可编辑脚本（换一个存在的键，或改为 INSERT/PUT）后点「⛔ 主动中止」并「↻ 重新启动」使新脚本生效。`
+  );
+}
+
+function handlePointMutation(s: ExperimentState, session: Session, exec: Execution, ins: Instr): StepOutcome {
+  const sessionId = session.id;
+  const key = ins.key!;
+  const op: 'insert' | 'delete' = ins.kind === 'INSERT' ? 'insert' : 'delete';
+
+  // INSERT 的表达式先求值：缺失参与加法 / 越界在此拒绝，不获取锁、不写私有集、PC 不前进
+  let value = 0;
+  if (op === 'insert') {
+    const evaluated = evaluateExpr(ins.expr!, exec.locals);
+    if (!evaluated.ok) {
+      exec.instructionError = { instrIndex: ins.index, message: evaluated.message };
+      const ev = emit(s, 'expr-rejected', `INSERT 键 ${key} 被拒绝：${evaluated.message}`, {
+        sessionId,
+        execId: exec.execId,
+        key,
+        data: { instrIndex: ins.index, expr: ins.expr, error: evaluated.message },
+      });
+      exec.eventSeqs.push(ev.seq);
+      return { ok: false, kind: 'error', sessionId, execId: exec.execId, message: evaluated.message };
+    }
+    value = evaluated.value;
+  }
+
+  // 1) 取得 [k,k+1) 排他范围保护；唤醒续跑或失败原地重试时复用已授予保护
+  let protection = findOwnedRangeProtection(s, exec.execId, ins.index);
+  if (!protection) {
+    const semantic = pointInterval(key);
+    const granularity: RangeGranularity = s.rangeLocks.granularity;
+    const bucketWidth = s.rangeLocks.bucketWidth;
+    // 同事务先 SCAN（持重叠 S 谓词保护）再写该键：识别为范围升级/可重入，原 S 保护保留
+    const ownOverlappingS = s.rangeLocks.protections.some(
+      (p) =>
+        p.execId === exec.execId &&
+        p.mode === 'S' &&
+        p.intervals.some((iv) => intervalsOverlap(iv, semantic)),
+    );
+    const target: RangeTarget = { kind: op, semantic: { ...semantic }, key, instrIndex: ins.index };
+    const attempt = requestRangeLock(s, exec, {
+      mode: 'X',
+      semantic,
+      granularity,
+      bucketWidth,
+      target,
+      instrIndex: ins.index,
+      isUpgrade: ownOverlappingS,
+    });
+    if (attempt.outcome === 'queued') {
+      if (attempt.died && exec.status === 'aborted') {
+        return {
+          ok: true,
+          kind: 'aborted',
+          sessionId,
+          execId: exec.execId,
+          reason: exec.abortReason ?? 'wait-die',
+          message: `${op.toUpperCase()} 键 ${key} 的范围申请触发 Wait-Die：执行 #${exec.execId} 被中止。`,
+        };
+      }
+      return {
+        ok: true,
+        kind: 'blocked',
+        sessionId,
+        execId: exec.execId,
+        waitId: attempt.request!.id,
+        message: `${op.toUpperCase()} 键 ${key} 阻塞：申请 [${key},${key + 1}) 排他范围保护时等待区间队列（申请 #${attempt.request!.id}），PC 停在该指令；释放后原申请继续。`,
+      };
+    }
+    protection = findOwnedRangeProtection(s, exec.execId, ins.index)!;
+  }
+
+  // 2) 在保护下判定当前可见存在性：私有写集（insert/put/delete 墓碑）先覆盖已提交视图
+  const cell = visibleCell(s, exec, key);
+  const actualDesc = protection.intervals.map((iv) => `[${iv.lo},${iv.hi})`).join('+');
+
+  if (op === 'insert') {
+    if (cell.present) {
+      const detail = `键 ${key} 的当前可见值为 ${cell.value}（来源：${
+        cell.via === 'private-write' ? '本事务私有写' : cell.via === 'committed' ? '已提交表' : cell.via
+      }）；`;
+      const message = preconditionFailureMessage('insert', key, ins.index, detail);
+      exec.instructionError = { instrIndex: ins.index, message };
+      const ev = emit(s, 'instr-rejected', message, {
+        sessionId,
+        execId: exec.execId,
+        key,
+        data: { instrIndex: ins.index, op, key, visible: cell, actualIntervals: protection.intervals, guidance: 'edit-script-then-restart' },
+      });
+      exec.eventSeqs.push(ev.seq);
+      return { ok: false, kind: 'error', sessionId, execId: exec.execId, message };
+    }
+
+    const ev = emit(
+      s,
+      'insert-private',
+      `INSERT 键 ${key} = ${value}：已取得 [${key},${key + 1}) 排他范围保护（实际保护 ${actualDesc}），且当前可见键不存在；写入本事务私有写集（op=insert）。已提交表暂不改变，其他事务仍看不到该行。`,
+      {
+        sessionId,
+        execId: exec.execId,
+        key,
+        data: { value, expr: ins.expr, actualIntervals: protection.intervals, previousPrivate: exec.writeSet[String(key)]?.value ?? null },
+      },
+    );
+    exec.writeSet[String(key)] = { key, value, expr: ins.expr, op: 'insert', atEvent: ev.seq };
+    exec.eventSeqs.push(ev.seq);
+    exec.instructionError = undefined;
+    exec.pc += 1;
+    exec.stepsExecuted += 1;
+    return executedOutcome(sessionId, exec, `INSERT ${key}=${value}：存在性检查通过，已写入私有写集（未提交）`);
+  }
+
+  // DELETE：仅当可见键存在
+  if (!cell.present) {
+    const detail =
+      cell.via === 'private-delete'
+        ? '本事务此前已删除该键（私有墓碑），'
+        : '已提交表与本事务私有写集中都不存在该键，';
+    const message = preconditionFailureMessage('delete', key, ins.index, detail);
+    exec.instructionError = { instrIndex: ins.index, message };
+    const ev = emit(s, 'instr-rejected', message, {
+      sessionId,
+      execId: exec.execId,
+      key,
+      data: { instrIndex: ins.index, op, key, visible: cell, actualIntervals: protection.intervals, guidance: 'edit-script-then-restart' },
+    });
+    exec.eventSeqs.push(ev.seq);
+    return { ok: false, kind: 'error', sessionId, execId: exec.execId, message };
+  }
+
+  const existing = exec.writeSet[String(key)];
+  let extraNote = '';
+  if (existing && existing.op === 'insert') {
+    // 本事务私有插入、从未提交给任何人：删除=撤销该私有条目，净写集为空，不需要墓碑
+    delete exec.writeSet[String(key)];
+    extraNote = ' 该键是本事务私有 INSERT 且尚未提交，已直接移除私有条目（净效果为空，提交时不会产生删除记录）。';
+  } else {
+    const ev = emit(
+      s,
+      'delete-private',
+      `DELETE 键 ${key}：已取得 [${key},${key + 1}) 排他范围保护（实际保护 ${actualDesc}），当前可见值 ${cell.value}；写入私有删除墓碑覆盖已提交视图，COMMIT 时才真正从已提交表移除。`,
+      {
+        sessionId,
+        execId: exec.execId,
+        key,
+        data: { previousVisible: cell.value, via: cell.via, actualIntervals: protection.intervals },
+      },
+    );
+    exec.writeSet[String(key)] = { key, value: 0, op: 'delete', atEvent: ev.seq };
+    exec.eventSeqs.push(ev.seq);
+    extraNote = '';
+  }
+  if (extraNote) {
+    const ev2 = emit(s, 'delete-private', `DELETE 键 ${key}：${extraNote.trim()}`, {
+      sessionId,
+      execId: exec.execId,
+      key,
+      data: { removedPrivateInsert: true },
+    });
+    exec.eventSeqs.push(ev2.seq);
+  }
+  exec.instructionError = undefined;
+  exec.pc += 1;
+  exec.stepsExecuted += 1;
+  return executedOutcome(
+    sessionId,
+    exec,
+    existing && existing.op === 'insert' ? `DELETE ${key}：撤销本事务私有插入（净空）` : `DELETE ${key}：已写私有删除墓碑（未提交）`,
+  );
+}
+
 function handlePut(s: ExperimentState, session: Session, exec: Execution, ins: Instr): StepOutcome {
   const key = ins.key!;
   const sessionId = session.id;
@@ -951,7 +1587,7 @@ function handlePut(s: ExperimentState, session: Session, exec: Execution, ins: I
     `PUT 键 ${key} = ${value}：已取得键 ${key} 的排他锁，写入本事务私有写集（覆盖该键旧私有值）；已提交表暂不改变，其他事务仍读旧值。`,
     { sessionId, execId: exec.execId, key, data: { value, expr, previousPrivate: exec.writeSet[String(key)]?.value ?? null } },
   );
-  exec.writeSet[String(key)] = { key, value, expr, atEvent: ev.seq };
+  exec.writeSet[String(key)] = { key, value, expr, op: 'put', atEvent: ev.seq };
   exec.eventSeqs.push(ev.seq);
   exec.instructionError = undefined;
   exec.pc += 1;
@@ -971,26 +1607,37 @@ function handleCommit(s: ExperimentState, session: Session, exec: Execution): St
   for (const w of writes) {
     const k = String(w.key);
     const from = Object.prototype.hasOwnProperty.call(s.values, k) ? (s.values[k] as number) : null;
-    s.values[k] = w.value;
-    const entry = {
+    const isDelete = w.op === 'delete';
+    if (isDelete) {
+      // DELETE 墓碑提交：从已提交表移除（键此后为缺失，不等于 0）
+      delete s.values[k];
+    } else {
+      s.values[k] = w.value;
+    }
+    const entry: ProvenanceEntry = {
       commitSeq,
       execId: exec.execId,
       sessionId,
       value: w.value,
       previous: from,
       eventSeq: 0, // 提交事件序号在下方回填
+      deleted: isDelete,
     };
     if (!s.provenance[k]) s.provenance[k] = [];
     s.provenance[k].push(entry);
-    commitWrites.push({ key: w.key, from, to: w.value });
+    commitWrites.push({ key: w.key, from, to: isDelete ? null : w.value, op: w.op ?? 'put' });
   }
 
   const ev = emit(
     s,
     'commit',
     `执行 #${exec.execId}（会话「${session.name}」，开始戳 t=${exec.startStamp}）执行 COMMIT：原子提交私有写集 ${writes.length} 项 —— ${commitWrites
-      .map((w) => `键${w.key}: ${w.from === null ? '缺失' : w.from} → ${w.to}`)
-      .join('，') || '（空写集）'}。提交编号 #${commitSeq}；随后释放本事务全部锁并按 FIFO 唤醒等待者。`,
+      .map((w) =>
+        w.op === 'delete'
+          ? `键${w.key}: ${w.from === null ? '缺失' : w.from} → 删除`
+          : `键${w.key}: ${w.from === null ? '缺失' : w.from} → ${w.to}`,
+      )
+      .join('，') || '（空写集）'}。提交编号 #${commitSeq}；随后释放本事务全部记录锁与范围保护并按 FIFO 唤醒等待者。`,
     { sessionId, execId: exec.execId, data: { commitSeq, writes: commitWrites } },
   );
   for (const k of Object.keys(s.provenance)) {
@@ -1018,13 +1665,14 @@ function handleCommit(s: ExperimentState, session: Session, exec: Execution): St
   const released = releaseExecLocks(s, exec.execId);
   pumpLocks(s);
 
+  const releasedCount = released.record.length + released.range.length;
   return {
     ok: true,
     kind: 'committed',
     sessionId,
     execId: exec.execId,
     commitSeq,
-    message: `COMMIT 成功：提交 #${commitSeq}，${writes.length} 项写入已原子进入已提交表；释放锁 ${released.length} 把并唤醒队列。重复点击提交不会再次生效。`,
+    message: `COMMIT 成功：提交 #${commitSeq}，${writes.length} 项写入/删除已原子进入已提交表；释放 ${releasedCount} 组记录锁/范围保护并唤醒队列。重复点击提交不会再次生效。`,
   };
 }
 
@@ -1101,6 +1749,32 @@ export function applyAction(prev: ExperimentState, action: UserAction): Experime
           'info',
           `裁决策略切换为「${policyLabel(action.policy)}」。该选择只影响之后新产生的阻塞裁决；已存在的状态、队列与轨迹保持不变。`,
           { data: { policy: action.policy } },
+        );
+      }
+      break;
+    }
+
+    case 'set-range-mode': {
+      const width = Math.max(
+        1,
+        Math.min(10000, Math.floor(action.bucketWidth ?? s.rangeLocks.bucketWidth) || DEFAULT_BUCKET_WIDTH),
+      );
+      const granularity: RangeGranularity = action.granularity;
+      const changed =
+        s.rangeLocks.granularity !== granularity ||
+        (granularity === 'bucket' && s.rangeLocks.bucketWidth !== width);
+      s.rangeLocks.granularity = granularity;
+      s.rangeLocks.bucketWidth = width;
+      if (changed) {
+        emit(
+          s,
+          'range-mode-changed',
+          `范围保护实现切换为「${granularity === 'precise' ? '精确区间锁（按半开区间交叠）' : `固定宽度桶（桶宽 ${width}，区间对齐到 0）`}」。` +
+            `该设置只影响之后新申请的实际保护区间；已授予的保护与已入队申请保留其申请时的几何快照，不会被 retroactive 改写，因此不会出现两套实验的范围锁互相污染。` +
+            (granularity === 'bucket'
+              ? '桶模式允许互不相交的语义范围因同桶而额外等待（UI 标记为「额外阻挡」），但桶并集覆盖原谓词，绝不会漏冲突。'
+              : '精确模式下只有半开区间真正交叠才冲突；端点相接（如 [10,20) 与 [20,21)）不阻挡。'),
+          { data: { granularity, bucketWidth: width } },
         );
       }
       break;

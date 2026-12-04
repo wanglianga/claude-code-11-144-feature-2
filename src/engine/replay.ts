@@ -4,6 +4,7 @@
 // applyAction 重放，再与快照逐切片比对，保证“界面与重放提交结果一致”。
 
 import { applyAction, createExperiment } from './engine';
+import { verifyAllScans } from './range';
 import type { ExperimentExport, ExperimentState, ReplayReport, UserAction } from './types';
 
 export const EXPORT_FORMAT = 'txn-lab-export' as const;
@@ -119,6 +120,38 @@ export function compareStates(replayed: ExperimentState, snapshot: ExperimentSta
     if (rQ !== sQ) diffs.push(`键 ${k} 等待队列不一致：重放[${rQ}] 快照[${sQ}]`);
   }
 
+  // 范围谓词结果：逐键、逐值、原谓词、实际保护、私有覆盖全部深比（不只比行数）
+  if (shortJson(replayed.scanResults) !== shortJson(snapshot.scanResults)) {
+    diffs.push(
+      `SCAN 谓词结果不一致：重放 ${replayed.scanResults.length} 次 / 快照 ${snapshot.scanResults.length} 次` +
+        `（需逐键核对键值、[l,r) 资格与实际保护，而非仅行数）`,
+    );
+  }
+
+  // 范围锁/队列：粒度设置、持有保护（几何/模式/归属/指令）与 FIFO 队列摘要必须一致
+  if (replayed.rangeLocks.granularity !== snapshot.rangeLocks.granularity) {
+    diffs.push(`范围粒度不一致：重放=${replayed.rangeLocks.granularity} 快照=${snapshot.rangeLocks.granularity}`);
+  }
+  if (replayed.rangeLocks.bucketWidth !== snapshot.rangeLocks.bucketWidth) {
+    diffs.push('范围桶宽不一致');
+  }
+  const rProt = replayed.rangeLocks.protections
+    .map((p) => `${p.id}:e${p.execId}:${p.mode}:${p.target.kind}#${p.target.instrIndex}:${p.intervals.map((i) => `[${i.lo},${i.hi})`).join('+')}`)
+    .sort()
+    .join('|');
+  const sProt = snapshot.rangeLocks.protections
+    .map((p) => `${p.id}:e${p.execId}:${p.mode}:${p.target.kind}#${p.target.instrIndex}:${p.intervals.map((i) => `[${i.lo},${i.hi})`).join('+')}`)
+    .sort()
+    .join('|');
+  if (rProt !== sProt) diffs.push(`范围保护集合不一致：重放[${rProt}] 快照[${sProt}]`);
+  const rRQ = replayed.rangeLocks.queue
+    .map((q) => `${q.id}:e${q.execId}:${q.mode}:${q.status}:seq${q.enqueueSeq}:${q.intervals.map((i) => `[${i.lo},${i.hi})`).join('+')}`)
+    .join('|');
+  const sRQ = snapshot.rangeLocks.queue
+    .map((q) => `${q.id}:e${q.execId}:${q.mode}:${q.status}:seq${q.enqueueSeq}:${q.intervals.map((i) => `[${i.lo},${i.hi})`).join('+')}`)
+    .join('|');
+  if (rRQ !== sRQ) diffs.push(`范围等待队列不一致：重放[${rRQ}] 快照[${sRQ}]`);
+
   if (replayed.trajectory.length !== snapshot.trajectory.length) {
     diffs.push(`轨迹长度不一致：重放 ${replayed.trajectory.length} 事件 / 快照 ${snapshot.trajectory.length} 事件`);
   } else {
@@ -144,14 +177,22 @@ export function compareStates(replayed: ExperimentState, snapshot: ExperimentSta
 export function replayWithReport(bundle: ExperimentExport): { state: ExperimentState; report: ReplayReport } {
   const state = replayBundle(bundle);
   const diffs = bundle.stateSnapshot ? compareStates(state, bundle.stateSnapshot) : [];
+  // 对重放出的每一次 SCAN 做逐键/谓词资格/保护覆盖/私有覆盖自洽核验
+  const scanChecks = verifyAllScans(state);
+  for (const check of scanChecks) {
+    if (!check.ok) diffs.push(...check.problems.map((p) => `扫描核验：${p}`));
+  }
   const report: ReplayReport = {
-    consistent: diffs.length === 0,
+    consistent: diffs.length === 0 && scanChecks.every((c) => c.ok),
     diffs,
+    scanChecks,
     replayed: {
       commitCount: state.commits.length,
       executionCount: Object.keys(state.executions).length,
       eventCount: state.trajectory.length,
       waitingCount: Object.values(state.locks).reduce((n, l) => n + l.queue.length, 0),
+      rangeWaitingCount: state.rangeLocks.queue.length,
+      scanCount: state.scanResults.length,
       committedExecs: Object.values(state.executions)
         .filter((e) => e.status === 'committed')
         .map((e) => e.execId)

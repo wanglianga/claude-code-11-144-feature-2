@@ -92,10 +92,20 @@ function EdgePath({ edge, nodes, overlay }: { edge: WaitEdge; nodes: Map<string,
   // 同向/反向边分两侧弯曲，避免 reciprocal 边完全重叠
   const bendAbove = overlay ? true : leftFirst;
   const g = edgeGeometry(a, b, bendAbove);
-  const color = overlay ? '#ff5d6c' : edge.reason === 'holder-conflict' ? '#6aa2ff' : '#b57bff';
-  const marker = overlay ? 'url(#arrow-red)' : edge.reason === 'holder-conflict' ? 'url(#arrow-blue)' : 'url(#arrow-purple)';
-  const label = `${keyLabel(edge.key, {})}·${edge.reason === 'holder-conflict' ? '持锁冲突' : '队列在前'}`;
-  const labelW = label.length * 11 + 14;
+  const isExtra = !overlay && edge.scope === 'extra';
+  const color = overlay
+    ? '#ff5d6c'
+    : isExtra
+      ? '#ff9f43'
+      : edge.reason === 'holder-conflict'
+        ? '#6aa2ff'
+        : '#b57bff';
+  const marker = overlay ? 'url(#arrow-red)' : isExtra ? 'url(#arrow-amber)' : edge.reason === 'holder-conflict' ? 'url(#arrow-blue)' : 'url(#arrow-purple)';
+  const rangeLabel = edge.geometry
+    ? `[${edge.geometry.lo},${edge.geometry.hi})·${edge.scope === 'extra' ? '桶碰撞额外' : edge.scope === 'real' ? '范围真冲突' : edge.reason === 'holder-conflict' ? '持锁冲突' : '队列在前'}`
+    : `${keyLabel(edge.key, {})}·${edge.reason === 'holder-conflict' ? '持锁冲突' : '队列在前'}`;
+  const label = rangeLabel;
+  const labelW = label.length * (edge.geometry ? 10.5 : 11) + 14;
   return (
     <g>
       <path
@@ -228,6 +238,9 @@ export function WaitGraph({ state }: { state: ExperimentState }) {
           <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M 0 0 L 10 5 L 0 10 z" fill="#ff5d6c" />
           </marker>
+          <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#ff9f43" />
+          </marker>
         </defs>
 
         {/* 最近检环快照（裁决前） */}
@@ -248,6 +261,7 @@ export function WaitGraph({ state }: { state: ExperimentState }) {
       <div className="graph-legend">
         <span><i className="lg-line" style={{ background: '#6aa2ff' }} />持锁冲突边（请求 vs 当前持有者）</span>
         <span><i className="lg-line lg-dash" style={{ borderColor: '#b57bff' }} />FIFO 队列前序依赖边（不得插队）</span>
+        <span><i className="lg-line" style={{ background: '#ff9f43' }} />粗桶碰撞的额外阻挡（原谓词不重叠）</span>
         <span><i className="lg-line lg-dash" style={{ borderColor: '#ff5d6c' }} />最近检环快照（裁决前，红色动画）</span>
         <span><i className="lg-dot" style={{ background: '#ffb454' }} />等待中</span>
         <span><i className="lg-dot" style={{ background: '#ff5d6c' }} />受害者/已中止</span>
